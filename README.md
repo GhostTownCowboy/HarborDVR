@@ -2,7 +2,7 @@
 
 **Your TV, your rules.** HarborDVR is a self-hosted IPTV DVR for Windows with live TV, an electronic program guide, scheduled recordings, and a recording library. No subscription to HarborDVR is required; bring your own authorized IPTV sources and FFmpeg.
 
-**Current version:** 0.15.1 (Windows updater preview). The distribution includes opt-in GitHub updates, database backup, idle checks and automatic rollback on setup or offline validation failure.
+**Current version:** 0.15.2 (Stability & Dashboard). Live system overview, recording scheduler recovery, source-removal safety and protected maintenance actions. Includes the opt-in Windows updater.
 
 ## Features
 
@@ -11,6 +11,8 @@
 - Manual, scheduled, series and team recordings; custom start/end times, padding, extensions and conservative recording retries.
 - MKV recording, storage reporting, conflict warnings and history cleanup.
 - Browser control on your trusted LAN or a private network.
+- Home dashboard with recording, guide, source, storage and scheduler health.
+- On-demand SQLite backup and sanitized diagnostic export.
 - Windows installer and [in-app updater](docs/UPDATES.md) for future stable releases.
 
 ## Install on Windows
@@ -40,7 +42,7 @@ python launcher.py --host 127.0.0.1
 
 ## Build and publish
 
-See [Windows build and release instructions](docs/WINDOWS.md). GitHub Actions builds and smoke-tests the Windows executable and installer on Windows; a manual workflow run makes downloadable artifacts, while a `v0.15.1` tag publishes an installer and SHA-256 checksum after tests pass. No release has been published by this source archive itself.
+See [Windows build and release instructions](docs/WINDOWS.md). GitHub Actions builds and smoke-tests the Windows executable and installer on Windows; a manual workflow run makes downloadable artifacts, while a `v0.15.2` tag publishes an installer and SHA-256 checksum after tests pass. No release has been published by this source archive itself.
 
 ## Security and data
 

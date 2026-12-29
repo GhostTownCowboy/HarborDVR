@@ -43,6 +43,10 @@ recording_health={}
 recording_start_lock=threading.RLock()
 update_maintenance=threading.Event()
 update_stage_lock=threading.Lock()
+scheduler_state_lock=threading.Lock()
+scheduler_state={'running':False,'last_tick':None,'last_success':None,'last_error':None,
+                 'consecutive_errors':0,'startup_repaired':0}
+scheduler_thread=None
 
 def connect():
     c=sqlite3.connect(DB, timeout=30,check_same_thread=False)
@@ -730,8 +734,9 @@ def import_m3u(data:bytes, source_name='m3u'):
             c.execute("""INSERT INTO channels(source,source_id,name,url,logo,grp,tvg_id,updated) VALUES(?,?,?,?,?,?,?,?)
               ON CONFLICT(source,source_id) DO UPDATE SET name=excluded.name,url=excluded.url,logo=excluded.logo,grp=excluded.grp,tvg_id=excluded.tvg_id,updated=excluded.updated""",
               (source_name,ident,name,url,logo,grp,tvg,imported))
-        stale=[r['id'] for r in c.execute('SELECT id FROM channels WHERE source=? AND updated!=?',(source_name,imported))]
+        stale=[r['id'] for r in c.execute('SELECT id FROM channels WHERE source=? AND (updated IS NULL OR updated!=?)',(source_name,imported))]
         for cid in stale:
+            c.execute("UPDATE jobs SET status='cancelled',error='Channel removed from refreshed playlist' WHERE channel_id=? AND status='scheduled'",(cid,))
             c.execute('DELETE FROM program_feeds WHERE program_id IN (SELECT id FROM programs WHERE channel_id=?)',(cid,))
             c.execute('DELETE FROM programs WHERE channel_id=?',(cid,))
             if c.execute('SELECT 1 FROM jobs WHERE channel_id=? LIMIT 1',(cid,)).fetchone():
@@ -821,6 +826,83 @@ def add_profile(body:ProfileInput):
         try:row=c.execute('INSERT INTO viewing_profiles(name) VALUES(?)',(name,))
         except sqlite3.IntegrityError:raise HTTPException(409,'Profile name already exists')
         return {'id':row.lastrowid,'name':name}
+
+def dashboard_snapshot():
+    now=int(time.time())
+    with contextlib.closing(connect()) as c:
+        counts=dict(c.execute(f"""SELECT COUNT(*) AS channels,
+          (SELECT COUNT(DISTINCT p.channel_id) FROM programs p JOIN channels ch ON ch.id=p.channel_id
+           WHERE {ACTIVE_CHANNEL_SQL} AND p.stop>?) AS guide_channels
+          FROM channels ch WHERE {ACTIVE_CHANNEL_SQL}""",(now,)).fetchone())
+        latest=c.execute(f"""SELECT MAX(p.stop) FROM programs p JOIN channels ch ON ch.id=p.channel_id
+                               WHERE {ACTIVE_CHANNEL_SQL} AND p.stop>?""",(now,)).fetchone()[0]
+        source=dict(c.execute("""SELECT COUNT(*) AS total,COALESCE(SUM(enabled=1),0) AS enabled,
+             COALESCE(SUM(enabled=1 AND last_error IS NOT NULL AND last_error!=''),0) AS errors,
+             COALESCE(SUM(enabled=1 AND updated IS NULL),0) AS pending,
+             MAX(CASE WHEN enabled=1 THEN updated END) AS last_refresh
+             FROM sources""").fetchone())
+        scheduled_sql="""FROM jobs j JOIN channels ch ON ch.id=j.channel_id
+             JOIN sources src ON src.name=ch.source AND src.enabled=1
+             WHERE j.status='scheduled' AND j.stop>?"""
+        upcoming=c.execute("SELECT COUNT(*) "+scheduled_sql,(now,)).fetchone()[0]
+        next_jobs=[dict(r) for r in c.execute("SELECT j.id,j.title,j.start,j.stop,ch.name AS channel "+scheduled_sql+" ORDER BY j.start,j.id LIMIT 5",(now,))]
+    health=get_recording_health()
+    # No file paths, FFmpeg URLs or raw errors in the dashboard recording summary.
+    active=[{k:j[k] for k in ('id','title','start','stop','bytes_written','ffmpeg_running','seconds_since_growth','health')} for j in health]
+    try:
+        directory=configured_recordings()
+        if not directory.is_dir():raise OSError('Recording directory unavailable')
+        usage=shutil.disk_usage(directory)
+        storage={'available':True,'total':usage.total,'free':usage.free}
+    except (OSError,ValueError):
+        storage={'available':False,'total':None,'free':None}
+    try:ffmpeg=bool(executable_ffmpeg(configured_ffmpeg()))
+    except (OSError,ValueError):ffmpeg=False
+    return {'version':updater.VERSION,'now':now,'active_recordings':active,'upcoming_count':upcoming,
+            'next_recordings':next_jobs,'guide':dict(counts,latest=latest),
+            'sources':source,'storage':storage,'ffmpeg_found':ffmpeg,'scheduler':scheduler_health()}
+
+@app.get('/api/dashboard')
+def dashboard():
+    return dashboard_snapshot()
+
+@app.get('/api/maintenance/diagnostics')
+def diagnostics():
+    """Allowlisted diagnostic fields only; deliberately omit all runtime paths and names."""
+    d=dashboard_snapshot()
+    return {'version':d['version'],'platform':sys.platform,'timestamp':d['now'],
+            'scheduler':d['scheduler'],'guide':d['guide'],'sources':d['sources'],
+            'storage':d['storage'],'ffmpeg_found':d['ffmpeg_found'],
+            'active_recordings':len(d['active_recordings']),
+            'recordings_needing_attention':sum(j['health']!='healthy' for j in d['active_recordings']),
+            'upcoming_recordings':d['upcoming_count']}
+
+@app.post('/api/maintenance/backup')
+def create_database_backup(request:Request):
+    if request.headers.get('X-HarborDVR-Backup')!='1':
+        raise HTTPException(403,'Explicit backup request required')
+    folder=ROOT/'backups'
+    folder.mkdir(exist_ok=True)
+    name='HarborDVR-'+dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+secrets.token_hex(8)+'.sqlite3'
+    destination=folder/name
+    partial=destination.with_suffix('.partial')
+    try:
+        updater.backup_database(DB,partial)
+        partial.replace(destination)
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise HTTPException(500,'Database backup failed. Check available local disk space.')
+    return {'name':name,'bytes':destination.stat().st_size,'download_url':'/api/maintenance/backups/'+name}
+
+@app.get('/api/maintenance/backups/{name}')
+def download_database_backup(name:str):
+    if not re.fullmatch(r'HarborDVR-\d{8}T\d{6}Z-[0-9a-f]{16}\.sqlite3',name):
+        raise HTTPException(404,'Backup not found')
+    folder=(ROOT/'backups').resolve()
+    file=(folder/name).resolve()
+    if not file.is_relative_to(folder) or not file.is_file():
+        raise HTTPException(404,'Backup not found')
+    return FileResponse(file,media_type='application/octet-stream',filename=name,headers={'Cache-Control':'no-store'})
 
 @app.get('/api/storage')
 def storage_dashboard():
@@ -1055,14 +1137,14 @@ def delete_source(source_id:int):
             r=c.execute('SELECT name FROM sources WHERE id=?',(source_id,)).fetchone()
             if not r:raise HTTPException(404,'No source')
             name=r['name']
+            cancelled=c.execute("UPDATE jobs SET status='cancelled',error='Source removed' WHERE status='scheduled' AND channel_id IN (SELECT id FROM channels WHERE source=?)",(name,)).rowcount
             kept_ids=[x['id'] for x in c.execute('''SELECT DISTINCT ch.id FROM channels ch
                 JOIN jobs j ON j.channel_id=ch.id WHERE ch.source=?''',(name,))]
             # Turn jobs' channel rows into detached historical records so the
             # original source name can be reused by a newly added playlist.
             if kept_ids:
-                archived='archived:source:'+str(source_id)
-                c.execute('UPDATE channels SET source=? WHERE source=? AND id IN ('+
-                    ','.join('?' for _ in kept_ids)+')',[archived,name,*kept_ids])
+                c.executemany('UPDATE channels SET source=? WHERE source=? AND id=?',
+                              [(f'archived:source:{source_id}:{ch_id}',name,ch_id) for ch_id in kept_ids])
                 c.executemany('INSERT OR IGNORE INTO hidden_channels(channel_id) VALUES(?)',
                               [(x,) for x in kept_ids])
             removed_ids=[x['id'] for x in c.execute('SELECT id FROM channels WHERE source=?',(name,))]
@@ -1074,9 +1156,8 @@ def delete_source(source_id:int):
                         c.execute('DELETE FROM '+table+' WHERE channel_id=?',(ch_id,))
                     c.execute('DELETE FROM stream_fallbacks WHERE primary_id=? OR alternate_id=?',(ch_id,ch_id))
                 c.execute('DELETE FROM channels WHERE source=?',(name,))
-            c.execute("UPDATE jobs SET status='cancelled',error='Source removed' WHERE status='scheduled' AND channel_id IN (SELECT id FROM channels WHERE source=?)",(name,))
             c.execute('DELETE FROM sources WHERE id=?',(source_id,))
-    return {'ok':True,'removed_channels':len(removed_ids),'preserved_recording_channels':len(kept_ids)}
+    return {'ok':True,'removed_channels':len(removed_ids),'preserved_recording_channels':len(kept_ids),'cancelled_scheduled':cancelled}
 
 def normalized_epg_name(value):
     value=value.casefold()
@@ -1245,10 +1326,12 @@ def get_recording_health():
     results=[]
     now=int(time.time())
     for j in jobs:
-        h=recording_health.get(j['id'],{})
-        try:size=Path(j['path']).stat().st_size if j['path'] else 0
+        with lock:
+            h=dict(recording_health.get(j['id'],{}))
+            proc=recording_processes.get(j['id'])
+        capture_path=h.get('path') or j['path']
+        try:size=Path(capture_path).stat().st_size if capture_path else 0
         except OSError:size=0
-        with lock:proc=recording_processes.get(j['id'])
         alive=(proc is not None and proc.poll() is None)
         last_growth=h.get('last_growth',j['start'])
         status='warning' if size==0 and now-j['start']>90 or size>0 and now-last_growth>90 else 'healthy'
@@ -1277,11 +1360,48 @@ def recordings():
         result.append(item)
     return result
 
+def safe_missing_ids(rows):
+    """A disconnected share is not evidence that recordings have been deleted."""
+    base=configured_recordings()
+    def verify_folder(folder):
+        try:
+            if not folder.is_dir():
+                raise OSError('Folder unavailable')
+            # Listing the actual folder verifies access, not just its drive letter.
+            with os.scandir(folder) as entries:
+                next(entries,None)
+        except (OSError,ValueError):
+            raise HTTPException(409,'A recording folder is unavailable. Reconnect the recording storage before purging missing entries.')
+    folders={base}
+    verify_folder(base)
+    missing=[]
+    for row in rows:
+        if not row['path']:
+            missing.append(row['id'])
+            continue
+        path=Path(row['path'])
+        if path.parent not in folders:
+            verify_folder(path.parent)
+            folders.add(path.parent)
+        try:
+            info=path.stat()
+            if not path.is_file() or info.st_size==0:
+                missing.append(row['id'])
+        except FileNotFoundError:
+            # A vanished parent during the scan is a storage failure, not a missing file.
+            verify_folder(path.parent)
+            missing.append(row['id'])
+        except (OSError,ValueError):
+            raise HTTPException(409,'Recording storage could not be checked safely. No entries were removed.')
+    for folder in folders:
+        verify_folder(folder)
+    return missing
+
 @app.get('/api/recordings/missing-preview')
 def missing_recordings_preview():
-    with connect() as c:
+    with contextlib.closing(connect()) as c:
         rows=c.execute("SELECT id,path FROM jobs WHERE status='completed'").fetchall()
-    missing=[r['id'] for r in rows if not file_present(r)]
+    missing=safe_missing_ids(rows)
     return {'missing_count':len(missing),'recording_files_preserved':True}
 
 class PurgeMissingInput(BaseModel):
@@ -1289,12 +1409,11 @@ class PurgeMissingInput(BaseModel):
 
 @app.post('/api/recordings/purge-missing')
 def purge_missing_recordings(body:PurgeMissingInput):
-    if body.confirm!='PURGE MISSING RECORDINGS':
-        raise HTTPException(400,'Confirmation required')
+    if body.confirm!='PURGE MISSING RECORDINGS':raise HTTPException(400,'Confirmation required')
     with lock:
-        with connect() as c:
+        with contextlib.closing(connect()) as c,c:
             rows=c.execute("SELECT id,path FROM jobs WHERE status='completed'").fetchall()
-            ids=[r['id'] for r in rows if not file_present(r)]
+            ids=safe_missing_ids(rows)
             for job_id in ids:
                 c.execute("DELETE FROM jobs WHERE id=? AND status='completed'",(job_id,))
     return {'ok':True,'deleted_entries':len(ids),'recording_files_preserved':True}
@@ -1533,7 +1652,9 @@ def monitor_recording(job_id, stream_url, initial_path, ffmpeg, initial_process,
         try:
             log=(ROOT/f'recording_{job_id}_recovery{attempts}.log').open('ab')
             proc=subprocess.Popen(recording_command(ffmpeg,stream_url,0,next_path),stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=log)
-            with lock:recording_processes[job_id]=proc
+            with lock:
+                recording_processes[job_id]=proc
+                recording_health[job_id]={'size':0,'last_growth':int(time.time()),'path':str(next_path)}
             parts.append(next_path)
             last_size=0
             last_progress=time.monotonic()
@@ -1558,85 +1679,132 @@ def monitor_recording(job_id, stream_url, initial_path, ffmpeg, initial_process,
 def safe_filename(title):
     return re.sub(r'[^a-zA-Z0-9 _.-]','_',title)[:90].strip() or 'Recording'
 
+def reconcile_interrupted_jobs(now=None):
+    """Only on real server startup; never attempt to overwrite partial media."""
+    now=int(time.time()) if now is None else now
+    with recording_start_lock,lock:
+        if recording_processes:
+            raise RuntimeError('Startup reconciliation cannot run while captures are tracked')
+        with contextlib.closing(connect()) as c,c:
+            interrupted=c.execute("UPDATE jobs SET status='failed',error='Recording interrupted by previous server shutdown; any partial media retained' WHERE status='recording'").rowcount
+            cancelled=c.execute("""UPDATE jobs SET status='cancelled',error='Recording source no longer active'
+                 WHERE status='scheduled' AND NOT EXISTS
+                 (SELECT 1 FROM channels ch JOIN sources src ON src.name=ch.source AND src.enabled=1 WHERE ch.id=jobs.channel_id)""").rowcount
+            missed=c.execute("UPDATE jobs SET status='missed',error='Scheduled recording ended while server was unavailable' WHERE status='scheduled' AND stop<=?",(now,)).rowcount
+    return {'interrupted':interrupted,'cancelled':cancelled,'missed':missed}
+
+def scheduler_health():
+    with scheduler_state_lock:
+        state=dict(scheduler_state)
+    alive=bool(scheduler_thread and scheduler_thread.is_alive())
+    last=state['last_success']
+    state['healthy']=bool(alive and last and time.time()-last<60 and not state['consecutive_errors'])
+    state['running']=alive
+    return state
+
+
 def worker():
     last_pass_sync=0
     last_source_check=0
+    startup_done=False
     while True:
-        now=int(time.time())
-        if now-last_pass_sync>=300:
-            try:sync_passes()
-            except Exception as exc:print('Pass sync error:',exc)
-            last_pass_sync=now
-        if now-last_source_check>=60:
-            last_source_check=now
-            with connect() as c:
-                builtin_due=[r['key'] for r in c.execute("SELECT key FROM builtin_feeds WHERE enabled=1 AND refresh_hours>0 AND (? - COALESCE(last_attempt,updated,0))>=refresh_hours*3600",(now,))]
-            for key in builtin_due:
-                with lock:
-                    if key in builtin_refreshing:continue
-                    builtin_refreshing.add(key)
-                def _run_builtin(k):
-                    try:refresh_builtin(k)
-                    except Exception as exc:print('Builtin refresh error:',k,exc)
-                    finally:
-                        with lock:builtin_refreshing.discard(k)
-                threading.Thread(target=_run_builtin,args=(key,),daemon=True).start()
-            with connect() as c:
-                due=[r['id'] for r in c.execute("SELECT id FROM sources WHERE enabled=1 AND refresh_hours>0 AND (? - COALESCE(last_attempt,updated,0)) >= refresh_hours*3600",(now,)).fetchall()]
-            for sid in due:
-                with lock:
-                    if sid in source_refreshing:continue
-                    source_refreshing.add(sid)
-                def background_refresh(source_id):
-                    try:refresh_source(source_id)
-                    except Exception as exc:print('Source refresh error:',source_id,exc)
-                    finally:
-                        with lock:source_refreshing.discard(source_id)
-                threading.Thread(target=background_refresh,args=(sid,),daemon=True).start()
-        with lock:
-            for jid,proc in recording_processes.items():
-                with connect() as c: row=c.execute('SELECT path FROM jobs WHERE id=?',(jid,)).fetchone()
-                try:size=Path(row['path']).stat().st_size if row and row['path'] else 0
-                except OSError:size=0
-                state=recording_health.setdefault(jid,{'size':0,'last_growth':now})
-                if size>state['size']:state.update(size=size,last_growth=now)
-        with recording_start_lock:
-            if not update_maintenance.is_set():
+        try:
+            with scheduler_state_lock:
+                scheduler_state['last_tick']=int(time.time())
+            if not startup_done:
+                repaired=reconcile_interrupted_jobs()
+                startup_done=True
+                with scheduler_state_lock:
+                    scheduler_state['startup_repaired']=sum(repaired.values())
+            now=int(time.time())
+            if now-last_pass_sync>=300:
+                try:sync_passes()
+                except Exception as exc:print('Pass sync error:',exc)
+                last_pass_sync=now
+            if now-last_source_check>=60:
+                last_source_check=now
                 with connect() as c:
-                    pending=c.execute("SELECT j.id,j.title,j.start,j.stop,c.url FROM jobs j JOIN channels c ON c.id=j.channel_id WHERE j.status='scheduled' AND j.start<=? AND EXISTS(SELECT 1 FROM sources src WHERE src.name=c.source AND src.enabled=1)",(now,)).fetchall()
-                for job in pending:
-                    jid=job['id']
-                    if now>=job['stop']:
-                        with connect() as c:c.execute("UPDATE jobs SET status='missed',error='Start time passed' WHERE id=? AND status='scheduled'",(jid,))
-                        continue
-                    filename=f"{dt.datetime.fromtimestamp(job['start']).strftime('%Y%m%d_%H%M')}_{safe_filename(job['title'])}_{jid}.mkv"
-                    dest=configured_recordings()/filename
-                    ffmpeg=executable_ffmpeg(configured_ffmpeg())
-                    if not ffmpeg:
-                        with connect() as c:c.execute("UPDATE jobs SET status='failed',error='FFmpeg not found' WHERE id=?",(jid,))
-                        continue
+                    builtin_due=[r['key'] for r in c.execute("SELECT key FROM builtin_feeds WHERE enabled=1 AND refresh_hours>0 AND (? - COALESCE(last_attempt,updated,0))>=refresh_hours*3600",(now,))]
+                for key in builtin_due:
+                    with lock:
+                        if key in builtin_refreshing:continue
+                        builtin_refreshing.add(key)
+                    def _run_builtin(k):
+                        try:refresh_builtin(k)
+                        except Exception as exc:print('Builtin refresh error:',k,exc)
+                        finally:
+                            with lock:builtin_refreshing.discard(k)
+                    threading.Thread(target=_run_builtin,args=(key,),daemon=True).start()
+                with connect() as c:
+                    due=[r['id'] for r in c.execute("SELECT id FROM sources WHERE enabled=1 AND refresh_hours>0 AND (? - COALESCE(last_attempt,updated,0)) >= refresh_hours*3600",(now,)).fetchall()]
+                for sid in due:
+                    with lock:
+                        if sid in source_refreshing:continue
+                        source_refreshing.add(sid)
+                    def background_refresh(source_id):
+                        try:refresh_source(source_id)
+                        except Exception as exc:print('Source refresh error:',source_id,exc)
+                        finally:
+                            with lock:source_refreshing.discard(source_id)
+                    threading.Thread(target=background_refresh,args=(sid,),daemon=True).start()
+            with lock:
+                for jid,proc in recording_processes.items():
+                    with connect() as c: row=c.execute('SELECT path FROM jobs WHERE id=?',(jid,)).fetchone()
+                    state=recording_health.setdefault(jid,{'size':0,'last_growth':now})
+                    capture_path=state.get('path') or (row['path'] if row else None)
+                    try:size=Path(capture_path).stat().st_size if capture_path else 0
+                    except OSError:size=0
+                    if size>state['size']:state.update(size=size,last_growth=now)
+            with recording_start_lock:
+                if not update_maintenance.is_set():
                     with connect() as c:
-                        updated=c.execute("UPDATE jobs SET status='recording',path=? WHERE id=? AND status='scheduled'",(str(dest),jid)).rowcount
-                    if not updated:continue
-                    duration=max(1,job['stop']-now)
-                    cmd=recording_command(ffmpeg, job['url'], duration, dest)
-                    try:
-                        log=(ROOT/f'recording_{jid}.log').open('ab')
-                        proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=log)
-                        with lock:
-                            recording_processes[jid]=proc
-                            recording_health[jid]={'size':0,'last_growth':now}
-                        threading.Thread(target=monitor_recording,args=(jid,job['url'],dest,ffmpeg,proc,log),daemon=True).start()
-                    except Exception as exc:
-                        with connect() as c:c.execute("UPDATE jobs SET status='failed',error=? WHERE id=?",(str(exc),jid))
-        with lock:
-            for key,value in list(active_streams.items()):
-                if now-value['last']>120:
-                    value['process'].terminate();active_streams.pop(key,None)
+                        pending=c.execute("SELECT j.id,j.title,j.start,j.stop,c.url FROM jobs j JOIN channels c ON c.id=j.channel_id WHERE j.status='scheduled' AND j.start<=? AND EXISTS(SELECT 1 FROM sources src WHERE src.name=c.source AND src.enabled=1)",(now,)).fetchall()
+                    for job in pending:
+                        jid=job['id']
+                        if now>=job['stop']:
+                            with connect() as c:c.execute("UPDATE jobs SET status='missed',error='Start time passed' WHERE id=? AND status='scheduled'",(jid,))
+                            continue
+                        filename=f"{dt.datetime.fromtimestamp(job['start']).strftime('%Y%m%d_%H%M')}_{safe_filename(job['title'])}_{jid}.mkv"
+                        dest=configured_recordings()/filename
+                        ffmpeg=executable_ffmpeg(configured_ffmpeg())
+                        if not ffmpeg:
+                            with connect() as c:c.execute("UPDATE jobs SET status='failed',error='FFmpeg not found' WHERE id=?",(jid,))
+                            continue
+                        with connect() as c:
+                            updated=c.execute("UPDATE jobs SET status='recording',path=? WHERE id=? AND status='scheduled' AND EXISTS(SELECT 1 FROM channels ch JOIN sources src ON src.name=ch.source AND src.enabled=1 WHERE ch.id=jobs.channel_id)",(str(dest),jid)).rowcount
+                        if not updated:continue
+                        duration=max(1,job['stop']-now)
+                        cmd=recording_command(ffmpeg, job['url'], duration, dest)
+                        try:
+                            log=(ROOT/f'recording_{jid}.log').open('ab')
+                            proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=log)
+                            with lock:
+                                recording_processes[jid]=proc
+                                recording_health[jid]={'size':0,'last_growth':now,'path':str(dest)}
+                            threading.Thread(target=monitor_recording,args=(jid,job['url'],dest,ffmpeg,proc,log),daemon=True).start()
+                        except Exception as exc:
+                            with connect() as c:c.execute("UPDATE jobs SET status='failed',error=? WHERE id=?",(str(exc),jid))
+            with lock:
+                for key,value in list(active_streams.items()):
+                    if now-value['last']>120:
+                        try:
+                            if value['process'].poll() is None:value['process'].terminate()
+                        except OSError:pass
+                        active_streams.pop(key,None)
+            with scheduler_state_lock:
+                scheduler_state.update(last_success=int(time.time()),last_error=None,consecutive_errors=0)
+        except Exception as exc:
+            # Do not leak provider URLs, credentials or recording paths into diagnostics.
+            with scheduler_state_lock:
+                scheduler_state['last_error']=type(exc).__name__
+                scheduler_state['consecutive_errors']+=1
+            print('HarborDVR scheduler iteration failed:',type(exc).__name__,flush=True)
         time.sleep(5)
 
 @app.on_event('startup')
 def startup():
     # Offline update health checks use a disposable database and never run the DVR worker.
-    if os.environ.get('HARBORDVR_UPDATE_PROBE')!='1':
-        threading.Thread(target=worker,daemon=True).start()
+    global scheduler_thread
+    if os.environ.get('HARBORDVR_UPDATE_PROBE')!='1' and not (scheduler_thread and scheduler_thread.is_alive()):
+        scheduler_thread=threading.Thread(target=worker,daemon=True,name='harbordvr-scheduler')
+        scheduler_thread.start()

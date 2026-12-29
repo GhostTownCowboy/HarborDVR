@@ -1,0 +1,13 @@
+# HarborDVR 0.15.2 maintenance
+
+Home displays current captures, upcoming jobs, latest guide end, channels with upcoming guide entries, source refresh status, free storage, FFmpeg availability and scheduler heartbeat. It refreshes every 15 seconds while open. The latest guide end is the farthest imported program, not a guarantee that every channel has that much data. FFmpeg availability checks the executable path, not the provider stream.
+
+On real server startup, previously marked recording jobs are marked failed/interrupted; any existing media (including separate recovery files) is retained. Jobs whose source was removed/disabled are cancelled; expired jobs become missed. Older active captures are not automatically resumed and the server never kills arbitrary FFmpeg processes. If you manually killed the original server mid-capture, confirm no orphan FFmpeg from that capture is still running before restarting or updating. The offline updater probe does not perform these repairs on your actual database. Scheduler errors are isolated so a transient exception does not silently end the recording worker. The dashboard reports the latest successful tick.
+
+Removing a playlist cancels its pending jobs before detaching history. If a channel disappears during refresh, future jobs on that removed channel are cancelled rather than stranded. Existing active captures and recorded files are retained. Missing-recording purge checks the configured recording folder and every historical recording parent before proposing or deleting entries, and rejects the entire purge if any folder is unavailable. A removed historical directory must be restored/reconnected or its specific history entries reviewed individually. It will never delete video files.
+
+Use Home > Back up database to create a consistent SQLite snapshot in the persistent data folder's backups directory and download it. The backup includes source URLs, login password hashes, sessions and schedules; do not post it, commit it, or send it to support. It does not include video files. Backups remain until you manually remove them. Restore only with the server stopped, and first retain a copy of the live database and WAL sidecars.
+
+Home > Download diagnostics exports only versions, platform, numerical counts, storage capacity, guide range, and scheduler state/error class. It does not include titles, usernames, paths, source URLs, passwords, session tokens, or raw logs.
+
+To update from 0.15.1, publish the tested v0.15.2 release, then open Updates from http://localhost:8090 on the installed Windows host. See UPDATES.md for update and rollback behavior. No database schema change was introduced. A live cross-version update remains to be validated on the Windows host.

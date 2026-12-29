@@ -1,4 +1,4 @@
-# HarborDVR 0.15.1 — Windows installation and GitHub releases
+# HarborDVR 0.15.2 — Windows installation and GitHub releases
 
 ## Preserve your current installation
 
@@ -57,22 +57,22 @@ To roll back the program, stop/uninstall the new package, then run the previous 
 1. Open the HarborDVR repository in GitHub Desktop and choose Repository > Show in Explorer.
 2. Extract this archive elsewhere. Copy the **contents** inside its HarborDVR folder into the repository root, not the folder itself. Do not overwrite the hidden .git directory.
 3. Review the Changes tab. You should see README.md, VERSION, launcher.py, app/, installer/, docs/, tests/, .github/ and .gitignore. Do not commit a database, virtual environment, recording, log, credentials or playlist containing credentials.
-4. Commit to main with summary `v0.15.1 - Windows distribution` and Push origin.
+4. Commit to main with summary `v0.15.2 - Windows distribution` and Push origin.
 5. On GitHub, open Actions > Windows distribution > Run workflow > main. A successful run artifacts section contains the built installer, checksum, and portable executable ZIP. First validate locally from this artifact before creating a public release.
-6. When ready to publish, use GitHub Desktop: open **History**, right-click the successful build commit, select **Create Tag**, enter `v0.15.1`, then return to Changes and **Push origin**. Alternatively, create and push the tag from a shell in the repository root.
+6. When ready to publish, use GitHub Desktop: open **History**, right-click the successful build commit, select **Create Tag**, enter `v0.15.2`, then return to Changes and **Push origin**. Alternatively, create and push the tag from a shell in the repository root.
 
    ```powershell
-   git tag v0.15.1
-   git push origin v0.15.1
+   git tag v0.15.2
+   git push origin v0.15.2
    ```
 
    The Windows workflow builds, tests, and creates a GitHub Release with the installer and checksum if successful. The release version must match VERSION. If the tag already exists, do not force-update it; choose a new release version after reviewing changes.
 
 ## Build on your Windows machine (alternative to Actions)
 
-Install Python 3.12, and Inno Setup 6. Run installer\build_exe.bat from the source folder. Compile installer\HarborDVR.iss with Inno Setup. Output is installer\output\HarborDVR-Setup-v0.15.1.exe. This builds an unsigned setup executable, so Windows may warn about an unknown publisher. FFmpeg is not bundled.
+Install Python 3.12, and Inno Setup 6. Run installer\build_exe.bat from the source folder. Compile installer\HarborDVR.iss with Inno Setup. Output is installer\output\HarborDVR-Setup-v0.15.2.exe. This builds an unsigned setup executable, so Windows may warn about an unknown publisher. FFmpeg is not bundled.
 
-Check the release hash using `Get-FileHash .\HarborDVR-Setup-v0.15.1.exe -Algorithm SHA256` against the published checksum.
+Check the release hash using `Get-FileHash .\HarborDVR-Setup-v0.15.2.exe -Algorithm SHA256` against the published checksum.
 
 ## Validation status
 

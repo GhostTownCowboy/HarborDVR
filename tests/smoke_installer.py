@@ -56,6 +56,12 @@ def exercise(exe, env, new):
                 if new:
                     session.post(base + "/api/setup", json={"password":PASSWORD}, timeout=5).raise_for_status()
                 session.post(base + "/api/login", json={"password":PASSWORD}, timeout=5).raise_for_status()
+                dashboard = session.get(base + "/api/dashboard", timeout=10)
+                dashboard.raise_for_status()
+                assert dashboard.json()["version"] == VERSION
+                diagnostics = session.get(base + "/api/maintenance/diagnostics", timeout=5)
+                diagnostics.raise_for_status()
+                assert PASSWORD not in diagnostics.text and str(env["HARBORDVR_DATA"]) not in diagnostics.text
                 d = session.get(base + "/api/updates/status", timeout=5)
                 d.raise_for_status()
                 assert d.json()["can_install"] and d.json()["current"] == VERSION

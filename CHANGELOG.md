@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.2 — Stability & Dashboard
+- Home dashboard with live health, guide horizon, next recordings, storage and source status.
+- Reconcile stale recording jobs after server shutdown (retain any partial files; no automatic capture restart); recover scheduler loop after exceptions.
+- Cancel stranded scheduled jobs before source archival; protect missing-media purge against unavailable folders.
+- On-demand SQLite backup and allowlisted diagnostic export.
+- No database schema changes or recording/guide UI redesign.
+
 ## 0.15.1 — Built-in updater preview
 - Stable GitHub release checking and an Updates tab.
 - Local Windows-only user-approved installation; SHA-256 verified new and previous installers.
