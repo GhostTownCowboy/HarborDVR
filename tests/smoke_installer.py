@@ -74,14 +74,15 @@ def exercise(exe, env, new):
             # Only this isolated, idle test process is killed. Never do this to a recording server.
             proc.terminate()
             proc.wait(timeout=20)
-    print(log_path.read_text(errors="replace"))
+            log.flush()
+            print(log_path.read_text(errors="replace"))
 
 
 def main():
     if os.name != "nt":
         raise SystemExit("Windows smoke test requires Windows.")
     with tempfile.TemporaryDirectory(prefix="HarborDVR smoke ") as tmp:
-        temp = Path(tmp)
+        temp = Path(tmp).resolve()
         app = temp / "Application Files"
         data = temp / "Persistent DVR Data"
         env = dict(os.environ, HARBORDVR_DATA=str(data))
@@ -97,7 +98,9 @@ def main():
             assert startup.exists(), "Startup shortcut was not installed"
             assert run(exe, "--version", env=env).strip() == VERSION
             check = run(exe, "--check", env=env)
-            assert str(data) in check and not data.exists(), check
+            reported = next(line.removeprefix("Data directory: ") for line in check.splitlines()
+                            if line.startswith("Data directory: "))
+            assert Path(reported).resolve() == data.resolve() and not data.exists(), check
             exercise(exe, env, new=True)
             assert (data / "dvr.sqlite3").exists()
             # Test a retained user media file and password across repair/reinstall.
@@ -111,6 +114,11 @@ def main():
             assert not startup.exists(), "Startup shortcut survived uninstall"
             assert (data / "dvr.sqlite3").exists() and sentinel.exists(), "User data was removed"
             print("Windows install, sign-in startup shortcut, frozen HTTP app, duplicate guard, reinstall and uninstall: PASS")
+        except Exception:
+            setup_log = temp / "setup.log"
+            if setup_log.is_file():
+                print(setup_log.read_text(errors="replace"))
+            raise
         finally:
             if uninstall.exists():
                 subprocess.run([str(uninstall),"/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART"], env=env, timeout=60)

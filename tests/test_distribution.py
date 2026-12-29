@@ -1,4 +1,5 @@
 """Synthetic regression coverage; never opens the user's data directory."""
+from contextlib import closing
 import os
 from pathlib import Path
 import socket
@@ -22,25 +23,27 @@ class DistributionTests(unittest.TestCase):
 
     def test_check_is_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp) / "nonexistent"
+            directory = (Path(tmp) / "nonexistent").resolve()
             result = subprocess.run(
                 [sys.executable, str(ROOT / "launcher.py"), "--check"],
                 env=dict(os.environ, HARBORDVR_DATA=str(directory)),
                 capture_output=True, text=True, check=True
             )
-            self.assertIn(str(directory), result.stdout)
+            reported = next(line.removeprefix("Data directory: ") for line in result.stdout.splitlines()
+                            if line.startswith("Data directory: "))
+            self.assertEqual(Path(reported).resolve(), directory)
             self.assertFalse(directory.exists())
 
     def test_ffmpeg_uses_saved_path(self):
         from launcher import ffmpeg_diagnostic
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             exe = root / "FFmpeg with spaces.exe"
             exe.write_bytes(b"fixture only")
-            with sqlite3.connect(root / "dvr.sqlite3") as c:
+            with closing(sqlite3.connect(root / "dvr.sqlite3")) as c, c:
                 c.execute("CREATE TABLE settings(key TEXT, val TEXT)")
                 c.execute("INSERT INTO settings VALUES('ffmpeg_path',?)", (str(exe),))
-            self.assertEqual(Path(ffmpeg_diagnostic(root)), exe)
+            self.assertEqual(Path(ffmpeg_diagnostic(root)).resolve(), exe.resolve())
 
     def test_occupied_port_is_rejected_before_data_creation(self):
         with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
@@ -67,7 +70,7 @@ class DVRRegressionTests(unittest.TestCase):
         cls.main = main
         cls.client = TestClient(main.app)  # no background worker; deterministic
         cls.now = int(time.time())
-        with main.connect() as c:
+        with closing(main.connect()) as c, c:
             c.executemany("INSERT INTO sources(id,name,m3u_url,enabled) VALUES(?,?,?,?)", [
                 (1, "Active", "http://example.invalid/active", 1),
                 (2, "Disabled", "http://example.invalid/inactive", 0),
@@ -123,7 +126,7 @@ class DVRRegressionTests(unittest.TestCase):
         padding = c.post("/api/record", json={"channel_id":1,"title":"Padded","start":start,"stop":stop,"pre_minutes":10,"post_minutes":30}).json()
         self.assertEqual((padding["start"],padding["stop"]), (start-600, stop+1800))
         self.assertEqual(c.post(f"/api/recordings/{jid}/cancel").status_code, 200)
-        with self.main.connect() as db:
+        with closing(self.main.connect()) as db, db:
             db.execute("INSERT INTO jobs(channel_id,title,start,stop,status,created) VALUES(1,'Failed',?,?,'failed',?)", (start, stop, self.now))
         preview = c.get("/api/recordings/purge-preview").json()
         self.assertEqual(preview["statuses"]["failed"], 1)
