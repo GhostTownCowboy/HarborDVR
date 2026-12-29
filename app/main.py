@@ -20,6 +20,7 @@ from urllib.parse import urljoin
 import xml.etree.ElementTree as ET
 
 import requests
+from app import updater
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +39,10 @@ active_streams={}
 recording_processes={}
 source_refreshing=set()
 recording_health={}
+# Only serialize the recording launch boundary with updater maintenance.
+recording_start_lock=threading.RLock()
+update_maintenance=threading.Event()
+update_stage_lock=threading.Lock()
 
 def connect():
     c=sqlite3.connect(DB, timeout=30,check_same_thread=False)
@@ -212,6 +217,8 @@ class JobIn(BaseModel):
 @app.middleware('http')
 async def auth(request:Request,call_next):
     path=request.url.path
+    if update_maintenance.is_set() and path not in ('/','/api/status','/api/updates/status') and not path.startswith('/static/'):
+        return JSONResponse({'error':'HarborDVR is preparing to restart for an update'},status_code=503)
     if path in ('/','/api/status','/api/login','/api/setup') or path.startswith('/static/'):
         return await call_next(request)
     if not setting('password'):
@@ -234,7 +241,104 @@ def status():
         count=c.execute('SELECT count(*) n FROM channels ch WHERE '+ACTIVE_CHANNEL_SQL).fetchone()['n']
         prog=c.execute('SELECT count(*) n FROM programs p JOIN channels ch ON ch.id=p.channel_id WHERE '+ACTIVE_CHANNEL_SQL).fetchone()['n']
         sources=[dict(r) for r in c.execute('SELECT s.name,s.enabled,(SELECT COUNT(*) FROM channels ch WHERE ch.source=s.name) channel_rows FROM sources s ORDER BY s.name')]
-    return {'sources':sources,'ready':bool(setting('password')),'channels':count,'programs':prog,'ffmpeg':bool(executable_ffmpeg(configured_ffmpeg()))}
+    return {'version':updater.VERSION,'sources':sources,'ready':bool(setting('password')),'channels':count,'programs':prog,'ffmpeg':bool(executable_ffmpeg(configured_ffmpeg()))}
+
+# Updates are authenticated, opt-in, and executable only from the local portal.
+def update_local(request:Request):
+    return bool(request.client and request.client.host in ('127.0.0.1','::1') and
+                request.url.hostname in LOCAL_HOSTS)
+
+def update_blockers():
+    blockers=updater.db_blockers(DB)
+    with lock:
+        if any(p.poll() is None for p in recording_processes.values()):
+            blockers.append('FFmpeg recording process is running')
+        if any(x['process'].poll() is None and time.time()-x['last']<120 for x in active_streams.values()):
+            blockers.append('Live TV is in use; stop playback and wait up to two minutes')
+    return blockers
+
+@app.get('/api/updates/status')
+def update_status(request:Request):
+    capable=bool(updater.installed_directory() and getattr(app.state,'update_shutdown',None) and update_local(request))
+    status=updater.read_json(ROOT/'updates'/'status.json')
+    phases=('downloading','backing_up','installing','rolling_back','restarting')
+    marker=ROOT/'updates'/'in-progress.json'
+    restarting=(status.get('phase')=='restarting' and time.time()-status.get('updated_at',0)<90)
+    busy=update_stage_lock.locked() or marker.exists() or restarting
+    if status.get('phase') in phases and not busy:
+        status={'phase':'failed','message':'An earlier update did not complete; check the updates folder.'}
+    return {'current':updater.VERSION,'can_install':capable,'state':status,
+            'busy':busy,
+            'blockers':update_blockers() if capable else []}
+
+@app.get('/api/updates/check')
+def update_check(request:Request,force:bool=False):
+    return {**update_status(request),**updater.check_latest(force)}
+
+class UpdateApproval(BaseModel):
+    version:str
+
+@app.post('/api/updates/install')
+def install_update(body:UpdateApproval,request:Request):
+    if not update_local(request) or request.headers.get('X-HarborDVR-Update')!='1':
+        raise HTTPException(403,'Open HarborDVR on localhost on the Windows DVR machine to install an update.')
+    folder=updater.installed_directory()
+    shutdown=getattr(app.state,'update_shutdown',None)
+    if not folder or not shutdown:
+        raise HTTPException(409,'Automatic installation is offered only by the installed Windows launcher.')
+    if not update_stage_lock.acquire(blocking=False):
+        raise HTTPException(409,'An update is already in progress.')
+    marker=ROOT/'updates'/'in-progress.json'
+    try:
+        last_state=updater.read_json(ROOT/'updates'/'status.json')
+        if marker.exists() or (last_state.get('phase')=='restarting' and time.time()-last_state.get('updated_at',0)<90):
+            raise HTTPException(409,'An update is already in progress.')
+        latest=updater.check_latest()
+        if not latest.get('available') or body.version!=latest.get('version'):
+            raise HTTPException(409,'Check for updates and approve the current available version.')
+        reasons=update_blockers()
+        if reasons:raise HTTPException(409,'; '.join(reasons))
+        updater.state(ROOT,'downloading','Preparing verified downloads while HarborDVR remains available.')
+
+        def finish(directory,new_hash,old_hash):
+            # Serialize with the scheduler's recording start and HLS process launch.
+            with recording_start_lock,lock:
+                reasons=update_blockers()
+                if reasons:raise RuntimeError('; '.join(reasons))
+                # An idle HLS process may remain in memory just before reaping.
+                # Do not leave any old live FFmpeg children running during replacement.
+                for key,stream in list(active_streams.items()):
+                    proc=stream['process']
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    active_streams.pop(key,None)
+                update_maintenance.set()
+                try:
+                    startup=Path(os.environ['APPDATA'])/'Microsoft/Windows/Start Menu/Programs/Startup/HarborDVR.lnk'
+                    plan={'root':str(ROOT),'install_dir':str(folder),'pid':os.getpid(),
+                          'old':updater.VERSION,'new':body.version,'new_hash':new_hash,'old_hash':old_hash,
+                          'host':app.state.update_host,'port':app.state.update_port,'autostart':startup.exists()}
+                    planfile=directory/'plan.json'
+                    updater.atomic_json(planfile,plan)
+                    updater.atomic_json(marker,{'plan':str(planfile)})
+                    updater.state(ROOT,'restarting','Downloads verified. Stopping idle DVR to back up and install.')
+                    subprocess.Popen([str(directory/'worker'/'HarborDVR.exe'),'--update-worker',str(planfile)],
+                                     cwd=directory/'worker',creationflags=subprocess.CREATE_NEW_CONSOLE)
+                    shutdown()
+                except BaseException:
+                    marker.unlink(missing_ok=True)
+                    update_maintenance.clear()
+                    raise
+
+        def background():
+            try:updater.stage_update(ROOT,folder,body.version,finish)
+            finally:update_stage_lock.release()
+        threading.Thread(target=background,daemon=True).start()
+        return {'accepted':True,'version':body.version}
+    except BaseException:
+        update_stage_lock.release()
+        raise
 
 @app.get('/api/app-settings')
 def read_app_settings():
@@ -1300,6 +1404,7 @@ def get_stream(channel_id, alternate=False):
     ffmpeg=executable_ffmpeg(configured_ffmpeg())
     if not ffmpeg:raise HTTPException(503,'FFmpeg not configured. Open Sources → Server settings and set the path to ffmpeg.exe.')
     with lock:
+        if update_maintenance.is_set():raise HTTPException(503,'Update restart in progress')
         existing=active_streams.get(channel_id)
         if existing and existing['process'].poll() is None:
             existing['last']=time.time();return
@@ -1495,33 +1600,35 @@ def worker():
                 except OSError:size=0
                 state=recording_health.setdefault(jid,{'size':0,'last_growth':now})
                 if size>state['size']:state.update(size=size,last_growth=now)
-        with connect() as c:
-            pending=c.execute("SELECT j.id,j.title,j.start,j.stop,c.url FROM jobs j JOIN channels c ON c.id=j.channel_id WHERE j.status='scheduled' AND j.start<=? AND EXISTS(SELECT 1 FROM sources src WHERE src.name=c.source AND src.enabled=1)",(now,)).fetchall()
-        for job in pending:
-            jid=job['id']
-            if now>=job['stop']:
-                with connect() as c:c.execute("UPDATE jobs SET status='missed',error='Start time passed' WHERE id=? AND status='scheduled'",(jid,))
-                continue
-            filename=f"{dt.datetime.fromtimestamp(job['start']).strftime('%Y%m%d_%H%M')}_{safe_filename(job['title'])}_{jid}.mkv"
-            dest=configured_recordings()/filename
-            ffmpeg=executable_ffmpeg(configured_ffmpeg())
-            if not ffmpeg:
-                with connect() as c:c.execute("UPDATE jobs SET status='failed',error='FFmpeg not found' WHERE id=?",(jid,))
-                continue
-            with connect() as c:
-                updated=c.execute("UPDATE jobs SET status='recording',path=? WHERE id=? AND status='scheduled'",(str(dest),jid)).rowcount
-            if not updated:continue
-            duration=max(1,job['stop']-now)
-            cmd=recording_command(ffmpeg, job['url'], duration, dest)
-            try:
-                log=(ROOT/f'recording_{jid}.log').open('ab')
-                proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=log)
-                with lock:
-                    recording_processes[jid]=proc
-                    recording_health[jid]={'size':0,'last_growth':now}
-                threading.Thread(target=monitor_recording,args=(jid,job['url'],dest,ffmpeg,proc,log),daemon=True).start()
-            except Exception as exc:
-                with connect() as c:c.execute("UPDATE jobs SET status='failed',error=? WHERE id=?",(str(exc),jid))
+        with recording_start_lock:
+            if not update_maintenance.is_set():
+                with connect() as c:
+                    pending=c.execute("SELECT j.id,j.title,j.start,j.stop,c.url FROM jobs j JOIN channels c ON c.id=j.channel_id WHERE j.status='scheduled' AND j.start<=? AND EXISTS(SELECT 1 FROM sources src WHERE src.name=c.source AND src.enabled=1)",(now,)).fetchall()
+                for job in pending:
+                    jid=job['id']
+                    if now>=job['stop']:
+                        with connect() as c:c.execute("UPDATE jobs SET status='missed',error='Start time passed' WHERE id=? AND status='scheduled'",(jid,))
+                        continue
+                    filename=f"{dt.datetime.fromtimestamp(job['start']).strftime('%Y%m%d_%H%M')}_{safe_filename(job['title'])}_{jid}.mkv"
+                    dest=configured_recordings()/filename
+                    ffmpeg=executable_ffmpeg(configured_ffmpeg())
+                    if not ffmpeg:
+                        with connect() as c:c.execute("UPDATE jobs SET status='failed',error='FFmpeg not found' WHERE id=?",(jid,))
+                        continue
+                    with connect() as c:
+                        updated=c.execute("UPDATE jobs SET status='recording',path=? WHERE id=? AND status='scheduled'",(str(dest),jid)).rowcount
+                    if not updated:continue
+                    duration=max(1,job['stop']-now)
+                    cmd=recording_command(ffmpeg, job['url'], duration, dest)
+                    try:
+                        log=(ROOT/f'recording_{jid}.log').open('ab')
+                        proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=log)
+                        with lock:
+                            recording_processes[jid]=proc
+                            recording_health[jid]={'size':0,'last_growth':now}
+                        threading.Thread(target=monitor_recording,args=(jid,job['url'],dest,ffmpeg,proc,log),daemon=True).start()
+                    except Exception as exc:
+                        with connect() as c:c.execute("UPDATE jobs SET status='failed',error=? WHERE id=?",(str(exc),jid))
         with lock:
             for key,value in list(active_streams.items()):
                 if now-value['last']>120:
@@ -1530,4 +1637,6 @@ def worker():
 
 @app.on_event('startup')
 def startup():
-    threading.Thread(target=worker,daemon=True).start()
+    # Offline update health checks use a disposable database and never run the DVR worker.
+    if os.environ.get('HARBORDVR_UPDATE_PROBE')!='1':
+        threading.Thread(target=worker,daemon=True).start()

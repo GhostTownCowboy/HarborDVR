@@ -25,6 +25,7 @@ data/
 recordings/
 streams/
 backups/
+updates/
 *.mkv
 *.mp4
 *.ts

@@ -109,6 +109,18 @@ class DVRRegressionTests(unittest.TestCase):
         self.assertEqual(c.get("/").status_code, 200)
         self.assertIn("Custom start/end", c.get("/").text)
 
+    def test_update_endpoints_and_source_install_guard(self):
+        from unittest.mock import patch
+        from app import updater
+        c=self.client
+        with patch.object(updater,"check_latest",return_value={"available":True,"version":"9.9.9"}):
+            d=c.get("/api/updates/check").json()
+            self.assertEqual(d["current"],updater.VERSION)
+            self.assertTrue(d["available"])
+            self.assertFalse(d["can_install"])
+            self.assertEqual(c.post("/api/updates/install",json={"version":"9.9.9"}).status_code,403)
+        self.assertIn("Software updates",c.get("/").text)
+
     def test_custom_recording_padding_extension_and_purge(self):
         c = self.client
         start = self.now + 1800

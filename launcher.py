@@ -82,17 +82,24 @@ def listening_socket(host, port):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="HarborDVR server")
     parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--update-worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--check", action="store_true", help="Show data and FFmpeg paths without starting or changing the DVR.")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8090)
     args = parser.parse_args(argv)
     root = data_directory()
+    if args.update_worker:
+        from app.updater import run_worker
+        return run_worker(args.update_worker.resolve())
     if args.check:
         print(f"HarborDVR {VERSION}")
         print(f"Data directory: {root}")
         print(f"Existing database: {'yes' if (root / 'dvr.sqlite3').is_file() else 'no'}")
         print(f"FFmpeg: {ffmpeg_diagnostic(root) or 'Not found; configure the executable in Sources > Server settings.'}")
         return 0
+    if (root / "updates" / "in-progress.json").exists():
+        print("An update is in progress. Wait for it to finish before starting HarborDVR.", file=sys.stderr)
+        return 1
     try:
         with instance_guard(), contextlib.closing(listening_socket(args.host, args.port)) as sock:
             print(f"HarborDVR {VERSION} | Data: {root}", flush=True)
@@ -102,6 +109,9 @@ def main(argv=None):
             from app.main import app
             config = uvicorn.Config(app, host=args.host, port=args.port, log_level="info", workers=1)
             server = uvicorn.Server(config)
+            app.state.update_shutdown = lambda: setattr(server, "should_exit", True)
+            app.state.update_host = args.host
+            app.state.update_port = args.port
             server.run(sockets=[sock])
             return 0 if server.started else 1
     except KeyboardInterrupt:

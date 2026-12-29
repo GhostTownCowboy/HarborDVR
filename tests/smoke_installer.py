@@ -51,10 +51,16 @@ def exercise(exe, env, new):
                     "installed server",
                 )
                 assert status["ready"] is not new, status
-                assert "HarborDVR" in session.get(base + "/", timeout=4).text
+                assert status["version"] == VERSION
+                assert "Software updates" in session.get(base + "/", timeout=4).text
                 if new:
                     session.post(base + "/api/setup", json={"password":PASSWORD}, timeout=5).raise_for_status()
                 session.post(base + "/api/login", json={"password":PASSWORD}, timeout=5).raise_for_status()
+                d = session.get(base + "/api/updates/status", timeout=5)
+                d.raise_for_status()
+                assert d.json()["can_install"] and d.json()["current"] == VERSION
+                refused = session.post(base + "/api/updates/install", json={"version":"999.0.0"}, timeout=5)
+                assert refused.status_code == 403
                 if new:
                     session.post(base + "/api/sources", json={
                         "name":"Synthetic retained source", "m3u_url":"http://example.invalid/list.m3u",
@@ -103,6 +109,14 @@ def main():
             assert Path(reported).resolve() == data.resolve() and not data.exists(), check
             exercise(exe, env, new=True)
             assert (data / "dvr.sqlite3").exists()
+            sys.path.insert(0,str(ROOT))
+            from app.updater import backup_database, probe_installed
+            probe_dir = temp / "Offline update probe"
+            probe_dir.mkdir()
+            snapshot = probe_dir / "snapshot.sqlite3"
+            backup_database(data / "dvr.sqlite3", snapshot)
+            probe_installed(exe, VERSION, snapshot, probe_dir, env)
+            assert snapshot.exists() and (data / "dvr.sqlite3").exists()
             # Test a retained user media file and password across repair/reinstall.
             sentinel = data / "recordings" / "keep-this-test-media.mkv"
             sentinel.write_bytes(b"synthetic retained file")

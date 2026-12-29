@@ -2,7 +2,7 @@
 
 **Your TV, your rules.** HarborDVR is a self-hosted IPTV DVR for Windows with live TV, an electronic program guide, scheduled recordings, and a recording library. No subscription to HarborDVR is required; bring your own authorized IPTV sources and FFmpeg.
 
-**Current version:** 0.15.0 (Windows distribution preview). This release packages the working 0.14.7e DVR; its recording, guide, source and playback code is unchanged.
+**Current version:** 0.15.1 (Windows updater preview). The distribution includes opt-in GitHub updates, database backup, idle checks and automatic rollback on setup or offline validation failure.
 
 ## Features
 
@@ -11,6 +11,7 @@
 - Manual, scheduled, series and team recordings; custom start/end times, padding, extensions and conservative recording retries.
 - MKV recording, storage reporting, conflict warnings and history cleanup.
 - Browser control on your trusted LAN or a private network.
+- Windows installer and [in-app updater](docs/UPDATES.md) for future stable releases.
 
 ## Install on Windows
 
@@ -39,7 +40,7 @@ python launcher.py --host 127.0.0.1
 
 ## Build and publish
 
-See [Windows build and release instructions](docs/WINDOWS.md). GitHub Actions builds and smoke-tests the Windows executable and installer on Windows; a manual workflow run makes downloadable artifacts, while a `v0.15.0` tag publishes an installer and SHA-256 checksum after tests pass. No release has been published by this source archive itself.
+See [Windows build and release instructions](docs/WINDOWS.md). GitHub Actions builds and smoke-tests the Windows executable and installer on Windows; a manual workflow run makes downloadable artifacts, while a `v0.15.1` tag publishes an installer and SHA-256 checksum after tests pass. No release has been published by this source archive itself.
 
 ## Security and data
 
@@ -49,7 +50,6 @@ The startup option runs at Windows sign-in under your user account, not as a pre
 
 ## Roadmap
 
-- 0.15.1: in-app update checks and safe update/rollback workflow.
 - 0.16.0: Docker and Compose packaging.
 - Future: unattended Windows service mode with explicit service-account and UNC share configuration.
 

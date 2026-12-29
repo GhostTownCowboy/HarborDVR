@@ -1,5 +1,5 @@
 #define AppName "HarborDVR"
-#define AppVersion "0.15.0"
+#define AppVersion "0.15.1"
 [Setup]
 AppId={{C2A5118B-4E2A-4CF6-85F4-69091D779C64}
 AppName={#AppName}

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.1 — Built-in updater preview
+- Stable GitHub release checking and an Updates tab.
+- Local Windows-only user-approved installation; SHA-256 verified new and previous installers.
+- Scheduler interlock, live-view protection and 30-minute recording safety window.
+- SQLite online backup; offline isolated health probe; previous installer rollback if setup or probe fails.
+- No schema changes. First release with updater must be installed manually.
+
 ## 0.15.0 — Windows distribution preview
 - Git-ready source tree, dedicated documentation, .gitignore, version file.
 - Windows launcher checks FFmpeg and reserves the selected port before database initialization; single-instance mutex on Windows.
