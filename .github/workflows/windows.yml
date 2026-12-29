@@ -1,0 +1,90 @@
+name: Windows distribution
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $version" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag must match VERSION"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Install test and build dependencies
+        run: python -m pip install -r requirements.txt -r installer/requirements-build.txt httpx
+      - name: Source regression tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Freeze runtime and static assets
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --name HarborDVR --add-data "app/static;app/static" --add-data "VERSION;." --collect-all uvicorn --collect-all fastapi launcher.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
+          & .\dist\HarborDVR\HarborDVR.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "Frozen application failed" }
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" }
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found" }
+          & $iscc installer\HarborDVR.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer compile failed" }
+      - name: Test installed app and data preservation
+        run: python tests/smoke_installer.py
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          New-Item -ItemType Directory -Path release
+          Copy-Item "installer/output/HarborDVR-Setup-v$version.exe" release/
+          Compress-Archive -Path dist/HarborDVR -DestinationPath "release/HarborDVR-portable-v$version.zip"
+          Get-ChildItem release -File | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Encoding ascii release/SHA256SUMS.txt
+      - name: Upload tested artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HarborDVR-Windows-v${{ steps.version.outputs.version }}
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: HarborDVR-Windows-v${{ needs.build.outputs.version }}
+          path: release
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release/* --repo "${GITHUB_REPOSITORY}" --verify-tag --title "HarborDVR ${GITHUB_REF_NAME} — Windows distribution" --notes "Windows per-user installer and portable runtime; FFmpeg remains external. Stop the existing DVR and back up its data before installing. Sign-in startup is optional. Builds are unsigned. Existing DVR data is retained." 

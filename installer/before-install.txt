@@ -1,0 +1,19 @@
+HarborDVR Windows Distribution
+
+Before installing or upgrading:
+- Wait for current recordings to finish and stop the old HarborDVR server.
+- Back up the data directory, including dvr.sqlite3 and any SQLite sidecars.
+- Install using the same Windows account that runs your current DVR.
+- By default the server uses %USERPROFILE%\HarborDVR for its database and
+  settings; the HARBORDVR_DATA environment variable still overrides it.
+
+This setup includes Python and the runtime dependencies. FFmpeg is not
+bundled; keep your existing FFmpeg installation or install it separately.
+Set its executable path in Sources > Server settings.
+
+Optional startup runs at sign-in, not before sign-in. It uses your account
+rather than a system service so mapped network drives can remain accessible.
+Mapped drives must be connected before a recording starts.
+
+Uninstalling removes installed application files and shortcuts, not your
+database, recording schedules, sources, or recorded media.
